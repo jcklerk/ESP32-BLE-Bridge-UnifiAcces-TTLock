@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <vector>
+#include <deque>
 #include "Models.h"
 
 class TTLockClient {
@@ -23,13 +24,29 @@ class TTLockClient {
   static bool supportsLocalUnlock(const LockConfig& lock);
   static bool supportsFactoryProvisioning(const LockConfig& lock);
 
+  struct DeviceStatus {
+    char mac[18]{};
+    char name[40]{};
+    int battery{-1};
+    uint32_t batteryUpdatedMs{0};
+    uint32_t lastUnlockMs{0};
+    bool lastUnlockOk{false};
+    uint32_t unlockDurationMs{0};
+  };
+  std::vector<DeviceStatus> deviceStatuses();
+
  private:
+  void recordStatus(const LockConfig& lock, bool ok, uint32_t durationMs, int battery = -1);
+  SemaphoreHandle_t statusMutex_{nullptr};
+  std::vector<DeviceStatus> statuses_;
+  SemaphoreHandle_t rxMutex_{nullptr};
+  std::deque<std::vector<uint8_t>> responseQueue_;
+  void clearResponses();
   static TTLockClient* active_;
   static void notifyCallback(NimBLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool isNotify);
 
   SemaphoreHandle_t responseSem_{nullptr};
   std::vector<uint8_t> rxBuffer_;
-  std::vector<uint8_t> responseFrame_;
 
   enum class ExchangeFailure : uint8_t {
     None,
@@ -58,7 +75,7 @@ class TTLockClient {
   const NimBLEAdvertisedDevice* findDevice(const char* mac, NimBLEScanResults& results);
   bool exchange(NimBLERemoteCharacteristic* writeChr, const std::vector<uint8_t>& frame,
                 const uint8_t aesKey[16], uint8_t expectedEcho,
-                std::vector<uint8_t>& plaintext, String& error);
+                std::vector<uint8_t>& plaintext, String& error, uint32_t timeoutMs = 0);
   void onNotify(const uint8_t* data, size_t len);
 
   static uint8_t crc8Maxim(const uint8_t* data, size_t len);

@@ -223,7 +223,9 @@ bool TTLockClient::resolveGatt(NimBLEClient* client, GattEndpoint& endpoint) {
 }
 
 void TTLockClient::begin() {
-  if (!responseSem_) responseSem_ = xSemaphoreCreateBinary();
+  if (!responseSem_) responseSem_ = xSemaphoreCreateCounting(8, 0);
+  if (!rxMutex_) rxMutex_ = xSemaphoreCreateMutex();
+  if (!statusMutex_) statusMutex_ = xSemaphoreCreateMutex();
   NimBLEDevice::init("TTLock-Bridge");
   NimBLEDevice::setPower(AppConfig::BLE_TX_POWER_DBM);
   startGatewayScanner();
@@ -296,17 +298,6 @@ bool TTLockClient::unlock(const LockConfig& lock, String& error) {
     Serial.printf("[TTLock][TIMING] attempt %u/%u FAILED duration=%lu ms error=%s\n",
                   attempt, AppConfig::UNLOCK_ATTEMPTS,
                   (unsigned long)(millis() - attemptStarted), localError.c_str());
-    // A protocol-level UNLOCK rejection means BLE/GATT communication worked.
-    // Reconnecting immediately is expensive and, as seen in the timing logs,
-    // can turn a quick rejection into a multi-second 0x3e connection failure.
-    // Keep transport failures retryable, but return protocol rejection promptly.
-    const bool protocolRejected =
-        localError == "UNLOCK rejected by lock" ||
-        localError == "CHECK_USER_TIME rejected by lock";
-    if (protocolRejected) {
-      Serial.println("[TTLock][RETRY] protocol rejection; skipping immediate BLE reconnect");
-      break;
-    }
     if (attempt < AppConfig::UNLOCK_ATTEMPTS) {
       Serial.printf("[TTLock][TIMING] retry delay %lu ms\n", (unsigned long)AppConfig::RETRY_DELAY_MS);
       delay(AppConfig::RETRY_DELAY_MS);
@@ -404,9 +395,7 @@ bool TTLockClient::initializeAttempt(LockConfig& lock, String& error) {
     }
 
     active_ = this;
-    rxBuffer_.clear();
-    responseFrame_.clear();
-    while (xSemaphoreTake(responseSem_, 0) == pdTRUE) {}
+    clearResponses();
     if (!notifyChr->subscribe(true, notifyCallback)) {
       error = "Could not subscribe to TTLock notifications";
       active_ = nullptr;
@@ -500,7 +489,10 @@ bool TTLockClient::initializeAttempt(LockConfig& lock, String& error) {
 
 bool TTLockClient::unlockAttempt(const LockConfig& lock, String& error, bool recoveryScan) {
   if (!validateProtocolForUnlock(lock, error)) return false;
-  return unlockV3Attempt(lock, error, recoveryScan);
+  const uint32_t started = millis();
+  const bool ok = unlockV3Attempt(lock, error, recoveryScan);
+  recordStatus(lock, ok, millis() - started);
+  return ok;
 }
 
 bool TTLockClient::unlockV3Attempt(const LockConfig& lock, String& error, bool recoveryScan) {
@@ -596,7 +588,7 @@ bool TTLockClient::unlockV3Attempt(const LockConfig& lock, String& error, bool r
   timing("stop continuous scanner");
 
   timingMark = millis();
-  bool connected = client->connect(address, false, false, true);
+  bool connected = client->connect(address, false, false, false);
   timing("BLE connect after sighting");
 
   if (!connected) {
@@ -632,9 +624,7 @@ bool TTLockClient::unlockV3Attempt(const LockConfig& lock, String& error, bool r
 
     timingMark = millis();
     active_ = this;
-    rxBuffer_.clear();
-    responseFrame_.clear();
-    while (xSemaphoreTake(responseSem_, 0) == pdTRUE) {}
+    clearResponses();
     timing("prepare notify state");
 
     timingMark = millis();
@@ -651,62 +641,101 @@ bool TTLockClient::unlockV3Attempt(const LockConfig& lock, String& error, bool r
     delay(AppConfig::BLE_POST_NOTIFY_SETTLE_MS);
     timing("post-notify settle");
 
-    // Battery reads are intentionally not part of the unlock path.
+    auto runTransaction = [&]() -> bool {
+      timingMark = millis();
+      std::vector<uint8_t> checkPayload = buildCheckUserTimePayload();
+      std::vector<uint8_t> checkFrame = buildFrame(lock, 0x55, checkPayload.data(), checkPayload.size());
+      timing("build 0x55 frame");
 
-    timingMark = millis();
-    std::vector<uint8_t> checkPayload = buildCheckUserTimePayload();
-    std::vector<uint8_t> checkFrame = buildFrame(lock, 0x55, checkPayload.data(), checkPayload.size());
-    timing("build 0x55 frame");
-
-    timingMark = millis();
-    std::vector<uint8_t> checkPlain;
-    if (!exchange(writeChr, checkFrame, lock.aesKey, 0x55, checkPlain, error)) {
-      if (lastExchangeFailure_ == ExchangeFailure::Transport ||
-          lastExchangeFailure_ == ExchangeFailure::Timeout) {
-        invalidateGattCache = true;
+      timingMark = millis();
+      std::vector<uint8_t> checkPlain;
+      if (!exchange(writeChr, checkFrame, lock.aesKey, 0x55, checkPlain, error)) {
+        if (lastExchangeFailure_ == ExchangeFailure::Transport ||
+            lastExchangeFailure_ == ExchangeFailure::Timeout) {
+          invalidateGattCache = true;
+        }
+        timing("0x55 exchange FAILED");
+        return false;
       }
-      timing("0x55 exchange FAILED");
-      break;
-    }
-    timing("0x55 exchange");
-    if (checkPlain.size() < 6 || checkPlain[1] != 0x01) {
-      error = "CHECK_USER_TIME rejected by lock";
-      break;
-    }
-
-    uint32_t ps = (uint32_t(checkPlain[2]) << 24) | (uint32_t(checkPlain[3]) << 16) |
-                  (uint32_t(checkPlain[4]) << 8) | uint32_t(checkPlain[5]);
-
-    if (time(nullptr) < 1577836800) {
-      error = "ESP system clock is not set; configure SNTP/time before unlocking";
-      break;
-    }
-
-    timingMark = millis();
-    std::vector<uint8_t> unlockPayload = buildUnlockPayload(ps, lock.unlockKey);
-    if (unlockPayload.empty()) {
-      error = "Invalid numeric unlock key";
-      break;
-    }
-    std::vector<uint8_t> unlockFrame = buildFrame(lock, 0x47, unlockPayload.data(), unlockPayload.size());
-    timing("build 0x47 frame");
-
-    timingMark = millis();
-    std::vector<uint8_t> unlockPlain;
-    if (!exchange(writeChr, unlockFrame, lock.aesKey, 0x47, unlockPlain, error)) {
-      if (lastExchangeFailure_ == ExchangeFailure::Transport ||
-          lastExchangeFailure_ == ExchangeFailure::Timeout) {
-        invalidateGattCache = true;
+      timing("0x55 exchange");
+      if (checkPlain.size() < 6) {
+        lastExchangeFailure_ = ExchangeFailure::InvalidFrame;
+        error = "Short CHECK_USER_TIME response";
+        return false;
       }
-      timing("0x47 exchange FAILED");
-      break;
+      if (checkPlain[1] != 0x01) {
+        error = "CHECK_USER_TIME rejected by lock";
+        return false;
+      }
+
+      uint32_t ps = (uint32_t(checkPlain[2]) << 24) | (uint32_t(checkPlain[3]) << 16) |
+                    (uint32_t(checkPlain[4]) << 8) | uint32_t(checkPlain[5]);
+
+      if (time(nullptr) < 1577836800) {
+        error = "ESP system clock is not set; configure SNTP/time before unlocking";
+        return false;
+      }
+
+      timingMark = millis();
+      std::vector<uint8_t> unlockPayload = buildUnlockPayload(ps, lock.unlockKey);
+      if (unlockPayload.empty()) {
+        error = "Invalid numeric unlock key";
+        return false;
+      }
+      std::vector<uint8_t> unlockFrame = buildFrame(lock, 0x47, unlockPayload.data(), unlockPayload.size());
+      timing("build 0x47 frame");
+
+      timingMark = millis();
+      std::vector<uint8_t> unlockPlain;
+      if (!exchange(writeChr, unlockFrame, lock.aesKey, 0x47, unlockPlain, error)) {
+        if (lastExchangeFailure_ == ExchangeFailure::Transport ||
+            lastExchangeFailure_ == ExchangeFailure::Timeout) {
+          invalidateGattCache = true;
+        }
+        timing("0x47 exchange FAILED");
+        return false;
+      }
+      timing("0x47 exchange");
+      if (unlockPlain.size() < 2 || unlockPlain[1] != 0x01) {
+        error = "UNLOCK rejected by lock";
+        return false;
+      }
+      return true;
+    };
+    for (uint8_t sessionAttempt = 0; sessionAttempt < 3; ++sessionAttempt) {
+      invalidateGattCache = false;
+      success = runTransaction();
+      if (success) { error = ""; break; }
+      const bool rejected = error == "UNLOCK rejected by lock" ||
+                            error == "CHECK_USER_TIME rejected by lock";
+      const bool brokenData = lastExchangeFailure_ == ExchangeFailure::InvalidFrame ||
+          lastExchangeFailure_ == ExchangeFailure::Crc ||
+          lastExchangeFailure_ == ExchangeFailure::Truncated ||
+          lastExchangeFailure_ == ExchangeFailure::Decrypt ||
+          lastExchangeFailure_ == ExchangeFailure::Opcode;
+      if (!client->isConnected() || (!rejected && !brokenData) || sessionAttempt == 2) break;
+      Serial.printf("[TTLock][RETRY] same connection transaction %u/3: %s\n",
+                    sessionAttempt + 2, error.c_str());
+      delay(100);
     }
-    timing("0x47 exchange");
-    if (unlockPlain.size() < 2 || unlockPlain[1] != 0x01) {
-      error = "UNLOCK rejected by lock";
-      break;
+    bool batteryDue = true;
+    for (const auto& status : deviceStatuses()) {
+      if (strcasecmp(status.mac, lock.mac) == 0 && status.battery >= 0 &&
+          millis() - status.batteryUpdatedMs < 60000) batteryDue = false;
     }
-    success = true;
+    if (success && batteryDue) {
+      // Query AFTER the motor command: battery checks never delay sending unlock.
+      // Use the TTLock state response, not 0x2A19 (often a constant 100%).
+      const uint8_t query[] = {'S','C','I','E','N','E','R'};
+      auto batteryFrame = buildFrame(lock, 0x14, query, sizeof(query));
+      std::vector<uint8_t> batteryPlain;
+      String batteryError;
+      if (exchange(writeChr, batteryFrame, lock.aesKey, 0x14, batteryPlain, batteryError, 500) &&
+          batteryPlain.size() >= 3 && batteryPlain[1] == 1 && batteryPlain[2] <= 100) {
+        recordStatus(lock, true, millis() - unlockStarted, batteryPlain[2]);
+      }
+      // An optional battery failure must never turn a successful unlock into failure.
+    }
 
     // CCCD subscription belongs to the current BLE connection, so unsubscribe
     // before disconnecting. The discovered GATT objects themselves remain cached.
@@ -755,6 +784,7 @@ void TTLockClient::notifyCallback(NimBLERemoteCharacteristic*, uint8_t* data, si
 }
 
 void TTLockClient::onNotify(const uint8_t* data, size_t len) {
+  if (xSemaphoreTake(rxMutex_, portMAX_DELAY) != pdTRUE) return;
   rxBuffer_.insert(rxBuffer_.end(), data, data + len);
 
   // TTLock payloads are encrypted binary. Never use CR/LF as the primary frame
@@ -773,14 +803,17 @@ void TTLockClient::onNotify(const uint8_t* data, size_t len) {
       rxBuffer_.erase(rxBuffer_.begin(), rxBuffer_.begin() + start);
     }
 
-    if (rxBuffer_.size() < 12) return;
-    if (rxBuffer_[0] != 0x7F || rxBuffer_[1] != 0x5A) return;
+    if (rxBuffer_.size() < 12) { xSemaphoreGive(rxMutex_); return; }
+    if (rxBuffer_[0] != 0x7F || rxBuffer_[1] != 0x5A) { xSemaphoreGive(rxMutex_); return; }
 
     const size_t payloadLen = rxBuffer_[11];
     const size_t frameLen = 12 + payloadLen + 1;  // header + payload + CRC
-    if (rxBuffer_.size() < frameLen) return;
+    if (rxBuffer_.size() < frameLen) { xSemaphoreGive(rxMutex_); return; }
 
-    responseFrame_.assign(rxBuffer_.begin(), rxBuffer_.begin() + frameLen);
+    if (responseQueue_.size() < 8) {
+      responseQueue_.emplace_back(rxBuffer_.begin(), rxBuffer_.begin() + frameLen);
+      xSemaphoreGive(responseSem_);
+    }
     rxBuffer_.erase(rxBuffer_.begin(), rxBuffer_.begin() + frameLen);
 
     // Consume the optional TTLock CR/LF transport terminator only after the
@@ -789,22 +822,26 @@ void TTLockClient::onNotify(const uint8_t* data, size_t len) {
       rxBuffer_.erase(rxBuffer_.begin(), rxBuffer_.begin() + 2);
     }
 
-    xSemaphoreGive(responseSem_);
-    return;
+    // Continue parsing coalesced notifications under the same mutex.
   }
+}
+
+void TTLockClient::clearResponses() {
+  xSemaphoreTake(rxMutex_, portMAX_DELAY);
+  rxBuffer_.clear();
+  responseQueue_.clear();
+  while (xSemaphoreTake(responseSem_, 0) == pdTRUE) {}
+  xSemaphoreGive(rxMutex_);
 }
 
 bool TTLockClient::exchange(NimBLERemoteCharacteristic* writeChr, const std::vector<uint8_t>& frame,
                             const uint8_t aesKey[16], uint8_t expectedEcho,
-                            std::vector<uint8_t>& plaintext, String& error) {
+                            std::vector<uint8_t>& plaintext, String& error, uint32_t timeoutMs) {
   lastExchangeFailure_ = ExchangeFailure::None;
-  while (xSemaphoreTake(responseSem_, 0) == pdTRUE) {}
-  responseFrame_.clear();
-
-  // Log only protocol metadata. Do not print plaintext, AES keys, admin secrets,
-  // unlock keys, or decrypted payloads.
+  plaintext.clear();
+  clearResponses();
+  if (!timeoutMs) timeoutMs = AppConfig::BLE_RESPONSE_TIMEOUT_MS;
   logProtocolEvent("TX", expectedEcho, frame.size());
-
   std::vector<uint8_t> wire = frame;
   wire.push_back(0x0D); wire.push_back(0x0A);
   for (size_t i = 0; i < wire.size(); i += 20) {
@@ -815,73 +852,85 @@ bool TTLockClient::exchange(NimBLERemoteCharacteristic* writeChr, const std::vec
       return false;
     }
   }
-
-  if (xSemaphoreTake(responseSem_, pdMS_TO_TICKS(AppConfig::BLE_RESPONSE_TIMEOUT_MS)) != pdTRUE) {
-    logProtocolEvent("TIMEOUT", expectedEcho, 0);
-    lastExchangeFailure_ = ExchangeFailure::Timeout;
-    error = "Timed out waiting for TTLock response";
-    return false;
-  }
-  logProtocolEvent("RX", expectedEcho, responseFrame_.size());
-  if (responseFrame_.size() < 13 || responseFrame_[0] != 0x7F || responseFrame_[1] != 0x5A) {
-    lastExchangeFailure_ = ExchangeFailure::InvalidFrame;
-    error = "Invalid TTLock response frame";
-    return false;
-  }
-  const uint8_t receivedCrc = responseFrame_.back();
-  const uint8_t calculatedCrc = crc8Maxim(responseFrame_.data(), responseFrame_.size() - 1);
-  const bool crcValid = calculatedCrc == receivedCrc;
-  if (!crcValid) {
-    // Some 5A01/V3 locks intermittently return a CRC byte that does not match
-    // CRC-8/MAXIM even though the encrypted response is otherwise valid. Do not
-    // accept it blindly: continue only so AES-CBC/PKCS#7 and the expected opcode
-    // can authenticate/validate the response below.
-    Serial.printf("[TTLock][CRC-WARN] cmd=0x%02X len=%u calculated=%02X received=%02X; validating decrypted response RAW: ",
-                  expectedEcho, static_cast<unsigned>(responseFrame_.size()),
-                  calculatedCrc, receivedCrc);
-    // Ciphertext only; credentials/plaintext are never logged.
-    for (size_t i = 0; i < responseFrame_.size(); ++i) Serial.printf("%02X ", responseFrame_[i]);
-    Serial.println();
-  }
-  size_t payloadLen = responseFrame_[11];
-  if (12 + payloadLen + 1 > responseFrame_.size()) {
-    lastExchangeFailure_ = ExchangeFailure::Truncated;
-    error = "Truncated TTLock response";
-    return false;
-  }
-  // The reference SDK only checks that COMM_INITIALIZATION got an envelope
-  // response; some factory firmware returns no encrypted command payload here.
-  if (payloadLen == 0 && expectedEcho == 0x45) {
-    plaintext.clear();
+  const uint32_t started = millis();
+  while (millis() - started < timeoutMs) {
+    const uint32_t elapsed = millis() - started;
+    if (elapsed >= timeoutMs) break;
+    const uint32_t remaining = timeoutMs - elapsed;
+    if (xSemaphoreTake(responseSem_, pdMS_TO_TICKS(remaining)) != pdTRUE) break;
+    std::vector<uint8_t> response;
+    xSemaphoreTake(rxMutex_, portMAX_DELAY);
+    if (!responseQueue_.empty()) {
+      response = std::move(responseQueue_.front());
+      responseQueue_.pop_front();
+    }
+    xSemaphoreGive(rxMutex_);
+    if (response.size() < 13) continue;
+    const size_t payloadLen = response[11];
+    if (payloadLen + 13 != response.size()) {
+      lastExchangeFailure_ = ExchangeFailure::Truncated;
+      error = "Truncated TTLock response";
+      return false;
+    }
+    // CRC is checked BEFORE decoding a status: corrupt data is never a rejection.
+    if (crc8Maxim(response.data(), response.size() - 1) != response.back()) {
+      lastExchangeFailure_ = ExchangeFailure::Crc;
+      error = "TTLock response CRC mismatch";
+      return false;
+    }
+    if (payloadLen == 0 && expectedEcho == 0x45) return true;
+    std::vector<uint8_t> decoded;
+    if (!aesCbcDecrypt(aesKey, response.data() + 12, payloadLen, decoded)) {
+      lastExchangeFailure_ = ExchangeFailure::Decrypt;
+      error = "Could not decrypt TTLock response";
+      return false;
+    }
+    if (decoded.size() < 2) {
+      lastExchangeFailure_ = ExchangeFailure::InvalidFrame;
+      error = "Short TTLock response";
+      return false;
+    }
+    if (decoded[0] != expectedEcho) {
+      logProtocolEvent("RX-SKIP", decoded[0], response.size(), "unsolicited/stale opcode");
+      continue; // Keep the original deadline; unsolicited pushes do not fail unlock.
+    }
+    plaintext = std::move(decoded);
+    error = "";
+    logProtocolEvent("RX-OK", expectedEcho, response.size());
     return true;
   }
-  if (!aesCbcDecrypt(aesKey, responseFrame_.data() + 12, payloadLen, plaintext)) {
-    lastExchangeFailure_ = ExchangeFailure::Decrypt;
-    error = crcValid ? "Could not decrypt TTLock response"
-                     : "TTLock response CRC mismatch and decrypt failed";
-    return false;
-  }
-  if (plaintext.size() < 2 || plaintext[0] != expectedEcho) {
-    logProtocolEvent("RX-ERROR", expectedEcho, responseFrame_.size(), "opcode mismatch");
-    lastExchangeFailure_ = ExchangeFailure::Opcode;
-    error = crcValid ? "TTLock response opcode does not match request"
-                     : "TTLock response CRC mismatch and opcode validation failed";
-    return false;
-  }
+  lastExchangeFailure_ = ExchangeFailure::Timeout;
+  error = "Timed out waiting for TTLock response";
+  return false;
+}
 
-  if (!crcValid) {
-    // The encrypted payload decrypted with valid PKCS#7 padding and echoed the
-    // exact command we are waiting for. Treat the bad RX CRC as a firmware quirk
-    // instead of forcing a disconnect/retry. The command status is still checked
-    // by the caller (e.g. 0x01 for CHECK_USER_TIME / UNLOCK success).
-    Serial.printf("[TTLock][CRC-WARN] cmd=0x%02X accepted after AES/padding/opcode validation\n",
-                  expectedEcho);
-  }
+std::vector<TTLockClient::DeviceStatus> TTLockClient::deviceStatuses() {
+  xSemaphoreTake(statusMutex_, portMAX_DELAY);
+  auto result = statuses_;
+  xSemaphoreGive(statusMutex_);
+  return result;
+}
 
-  Serial.printf("[TTLock] RX-OK cmd=0x%02X status=0x%02X plaintext_bytes=%u (payload redacted)%s\n",
-                expectedEcho, plaintext[1], static_cast<unsigned>(plaintext.size()),
-                crcValid ? "" : " CRC-WARN");
-  return true;
+void TTLockClient::recordStatus(const LockConfig& lock, bool ok, uint32_t durationMs, int battery) {
+  xSemaphoreTake(statusMutex_, portMAX_DELAY);
+  auto it = std::find_if(statuses_.begin(), statuses_.end(), [&](const DeviceStatus& s) {
+    return strcasecmp(s.mac, lock.mac) == 0;
+  });
+  if (it == statuses_.end()) {
+    if (statuses_.size() >= 32) statuses_.erase(statuses_.begin());
+    statuses_.emplace_back();
+    it = statuses_.end() - 1;
+    strlcpy(it->mac, lock.mac, sizeof(it->mac));
+  }
+  strlcpy(it->name, lock.name, sizeof(it->name));
+  it->lastUnlockMs = millis();
+  it->lastUnlockOk = ok;
+  it->unlockDurationMs = durationMs;
+  if (battery >= 0 && battery <= 100) {
+    it->battery = battery;
+    it->batteryUpdatedMs = millis();
+  }
+  xSemaphoreGive(statusMutex_);
 }
 
 uint8_t TTLockClient::crc8Maxim(const uint8_t* data, size_t len) {

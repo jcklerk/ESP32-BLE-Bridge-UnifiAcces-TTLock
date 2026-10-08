@@ -120,6 +120,25 @@ void WebPortal::begin() {
     sendJson(200, doc);
   });
 
+  server_.on("/api/devices", HTTP_GET, [this]() {
+    if (!authenticated()) { sendError(401, "Login required"); return; }
+    JsonDocument doc;
+    JsonArray devices = doc["devices"].to<JsonArray>();
+    for (const auto& status : ttlock_.deviceStatuses()) {
+      JsonObject d = devices.add<JsonObject>();
+      d["mac"] = status.mac;
+      d["name"] = status.name;
+      if (status.battery >= 0) {
+        d["battery"] = status.battery;
+        d["battery_age_ms"] = millis() - status.batteryUpdatedMs;
+      }
+      d["last_unlock_ok"] = status.lastUnlockOk;
+      d["last_unlock_age_ms"] = millis() - status.lastUnlockMs;
+      d["unlock_duration_ms"] = status.unlockDurationMs;
+    }
+    sendJson(200, doc);
+  });
+
   server_.on("/api/setup", HTTP_POST, [this]() {
     if (settings_.hasAdminPassword()) { sendError(403, "Already configured"); return; }
     JsonDocument doc;
