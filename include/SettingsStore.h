@@ -19,6 +19,10 @@ class SettingsStore {
   String getWebhookToken() const;
   String regenerateWebhookToken();
   bool verifyWebhookToken(const String& token) const;
+  bool savePairedBundle(const String& mac, const String& encryptedJson);
+  String pairedBundle(const String& mac) const;
+  bool removePairedBundle(const String& mac);
+  bool hasFreePairedSlot() const;
 
  private:
   mutable Preferences prefs_;

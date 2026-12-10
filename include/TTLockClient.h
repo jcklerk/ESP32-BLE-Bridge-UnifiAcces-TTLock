@@ -18,6 +18,7 @@ class TTLockClient {
   // Factory-reset V3 lock provisioning. The returned LockConfig contains the
   // lock-generated AES key and locally generated unlock/admin secrets.
   bool initializeNewLock(LockConfig& lock, String& error);
+  bool pairThirdParty(LockConfig& lock, String& error);
   std::vector<BleScanItem> scan(uint32_t durationMs = 4000);
   static TTLockProtocolFamily protocolFamily(const LockConfig& lock);
   static const char* protocolName(const LockConfig& lock);
@@ -69,6 +70,7 @@ class TTLockClient {
 
   bool unlockAttempt(const LockConfig& lock, String& error, bool recoveryScan = false);
   bool unlockV3Attempt(const LockConfig& lock, String& error, bool recoveryScan = false);
+  bool thirdPartyAttempt(LockConfig& lock, bool pairing, String& error, bool recovery = false);
   bool resolveGatt(NimBLEClient* client, GattEndpoint& endpoint);
   bool validateProtocolForUnlock(const LockConfig& lock, String& error) const;
   bool initializeAttempt(LockConfig& lock, String& error);

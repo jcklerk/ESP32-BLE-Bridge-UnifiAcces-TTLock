@@ -22,6 +22,9 @@ struct LockConfig {
   uint8_t scene{2};
   uint16_t groupId{1};
   uint16_t orgId{1};
+  bool thirdParty{false};
+  uint32_t thirdPartyToken{0};
+  uint8_t bridgeAddress[6]{};
 };
 
 struct UnlockJob {

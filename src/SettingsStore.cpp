@@ -2,6 +2,7 @@
 #include "Util.h"
 #include <esp_system.h>
 #include <mbedtls/sha256.h>
+#include <ArduinoJson.h>
 
 bool SettingsStore::begin() {
   return prefs_.begin("ttlock", false);
@@ -111,4 +112,54 @@ bool SettingsStore::verifyWebhookToken(const String& token) const {
   uint8_t diff = 0;
   for (size_t i = 0; i < expected.length(); ++i) diff |= expected[i] ^ token[i];
   return diff == 0;
+}
+
+// Each slot contains a public MAC and an AES-GCM encrypted lock bundle. Never
+// write the pairing key or token in plaintext to Preferences.
+bool SettingsStore::hasFreePairedSlot() const {
+  for (int i = 0; i < 12; ++i) {
+    String slot = "pair" + String(i);
+    if (prefs_.getString(slot.c_str(), "").isEmpty()) return true;
+  }
+  return false;
+}
+String SettingsStore::pairedBundle(const String& mac) const {
+  for (int i = 0; i < 12; ++i) {
+    String slot = "pair" + String(i);
+    String record = prefs_.getString(slot.c_str(), "");
+    JsonDocument doc;
+    if (deserializeJson(doc, record)) continue;
+    String saved = doc["mac"] | "";
+    if (saved.equalsIgnoreCase(mac)) return String(doc["bundle"] | "");
+  }
+  return "";
+}
+
+bool SettingsStore::savePairedBundle(const String& mac, const String& encryptedJson) {
+  int freeSlot = -1;
+  for (int i = 0; i < 12; ++i) {
+    String slot = "pair" + String(i);
+    String record = prefs_.getString(slot.c_str(), "");
+    if (record.isEmpty()) { if (freeSlot < 0) freeSlot = i; continue; }
+    JsonDocument doc;
+    if (deserializeJson(doc, record)) continue;
+    String saved = doc["mac"] | "";
+    if (saved.equalsIgnoreCase(mac)) { freeSlot = i; break; }
+  }
+  if (freeSlot < 0) return false;
+  JsonDocument doc; doc["mac"] = mac; doc["bundle"] = encryptedJson;
+  String record; serializeJson(doc, record);
+  String slot = "pair" + String(freeSlot);
+  return prefs_.putString(slot.c_str(), record) == record.length();
+}
+
+bool SettingsStore::removePairedBundle(const String& mac) {
+  for (int i = 0; i < 12; ++i) {
+    String slot = "pair" + String(i);
+    JsonDocument doc;
+    if (deserializeJson(doc, prefs_.getString(slot.c_str(), ""))) continue;
+    String saved = doc["mac"] | "";
+    if (saved.equalsIgnoreCase(mac)) return prefs_.remove(slot.c_str());
+  }
+  return false;
 }

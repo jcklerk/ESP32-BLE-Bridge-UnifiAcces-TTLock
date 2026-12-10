@@ -48,7 +48,8 @@ static void unlockWorker(void*) {
       // V7.9 reliability queue: any failed round may be deferred again up to
       // MAX_DEFERRED_UNLOCK_RETRIES. This includes a lock-level 0x47 rejection:
       // BLE worked, but the request was not accepted, so do not silently drop it.
-      if (!ok && job.deferredRetries < AppConfig::MAX_DEFERRED_UNLOCK_RETRIES) {
+      const bool uncertainThirdPartyOpen = job.lock.thirdParty && error.startsWith("Third-party open outcome unknown");
+      if (!ok && !uncertainThirdPartyOpen && job.deferredRetries < AppConfig::MAX_DEFERRED_UNLOCK_RETRIES) {
         job.deferredRetries++;
         const UBaseType_t waiting = uxQueueMessagesWaiting(unlockQueue);
         const bool clockNotReady = error.indexOf("system clock") >= 0 ||

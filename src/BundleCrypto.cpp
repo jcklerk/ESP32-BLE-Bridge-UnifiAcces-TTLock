@@ -12,6 +12,11 @@ bool BundleCrypto::lockToPlainJson(const LockConfig& lock, String& out) {
   doc["mac"] = lock.mac;
   doc["aes_key"] = Util::bytesToHex(lock.aesKey, sizeof(lock.aesKey));
   doc["unlock_key"] = lock.unlockKey;
+  if (lock.thirdParty) {
+    doc["mode"] = "third_party";
+    doc["third_token"] = lock.thirdPartyToken;
+    doc["bridge_address"] = Util::bytesToHex(lock.bridgeAddress, sizeof(lock.bridgeAddress));
+  }
   if (lock.adminPs) doc["admin_ps"] = lock.adminPs;
   if (strlen(lock.adminPasscode)) doc["admin_passcode"] = lock.adminPasscode;
   doc["protocol_type"] = lock.protocolType;
@@ -40,6 +45,16 @@ bool BundleCrypto::plainJsonToLock(const uint8_t* data, size_t len, LockConfig& 
     return false;
   }
   strlcpy(out.unlockKey, doc["unlock_key"] | "", sizeof(out.unlockKey));
+  String mode = doc["mode"] | "v3";
+  if (mode != "v3" && mode != "third_party") { error = "Unknown lock mode"; return false; }
+  out.thirdParty = mode == "third_party";
+  if (out.thirdParty) {
+    if (!doc["third_token"].is<uint32_t>() ||
+        !Util::hexToBytes(String(doc["bridge_address"] | ""), out.bridgeAddress, sizeof(out.bridgeAddress))) {
+      error = "Third-party bundle is missing pairing credentials"; return false;
+    }
+    out.thirdPartyToken = doc["third_token"].as<uint32_t>();
+  }
   out.adminPs = doc["admin_ps"] | 0;
   strlcpy(out.adminPasscode, doc["admin_passcode"] | "", sizeof(out.adminPasscode));
   out.protocolType = doc["protocol_type"] | 5;
@@ -47,7 +62,7 @@ bool BundleCrypto::plainJsonToLock(const uint8_t* data, size_t len, LockConfig& 
   out.scene = doc["scene"] | 2;
   out.groupId = doc["group_id"] | 1;
   out.orgId = doc["org_id"] | 1;
-  if (strlen(out.mac) != 17 || strlen(out.unlockKey) == 0) {
+  if (strlen(out.mac) != 17 || (!out.thirdParty && strlen(out.unlockKey) == 0)) {
     error = "Bundle is missing MAC or unlock key";
     return false;
   }

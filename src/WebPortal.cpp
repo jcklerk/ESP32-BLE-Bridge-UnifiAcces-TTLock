@@ -273,13 +273,76 @@ void WebPortal::begin() {
     if (!authenticated()) { sendError(401, "Login required"); return; }
     JsonDocument doc; if (!readJson(doc)) return;
     LockConfig lock; String error;
-    if (!parseLock(doc.as<JsonVariantConst>(), lock, error)) { sendError(400, error); return; }
+    bool parsed = doc["ttlock"].is<JsonObjectConst>()
+        ? bundleCrypto_.decryptLock(doc.as<JsonVariantConst>(), lock, error)
+        : parseLock(doc.as<JsonVariantConst>(), lock, error);
+    if (!parsed) { Util::secureZero(&lock, sizeof(lock)); sendError(400, error); return; }
     if (xSemaphoreTake(bleMutex_, pdMS_TO_TICKS(100)) != pdTRUE) { Util::secureZero(&lock, sizeof(lock)); sendError(409, "BLE busy"); return; }
     bool ok = ttlock_.unlock(lock, error);
     xSemaphoreGive(bleMutex_);
     Util::secureZero(&lock, sizeof(lock));
     if (!ok) { sendError(502, error); return; }
     JsonDocument out; out["ok"] = true; out["message"] = "Unlock succeeded and BLE disconnected"; sendJson(200, out);
+  });
+
+  server_.on("/api/locks/third-party/pair", HTTP_POST, [this]() {
+    if (!authenticated()) { sendError(401, "Login required"); return; }
+    JsonDocument doc; if (!readJson(doc)) return;
+    LockConfig lock{};
+    strlcpy(lock.id, doc["id"] | "lock", sizeof(lock.id));
+    strlcpy(lock.name, doc["name"] | "TTLock", sizeof(lock.name));
+    strlcpy(lock.mac, doc["mac"] | "", sizeof(lock.mac));
+    lock.protocolType = doc["protocol_type"] | 5;
+    lock.protocolVersion = doc["protocol_version"] | 3;
+    if (strlen(lock.mac) != 17) { sendError(400, "Select a lock MAC"); return; }
+    if (!settings_.hasSiteKey()) { sendError(409, "Site key is not configured"); return; }
+    if (!settings_.pairedBundle(lock.mac).isEmpty()) { sendError(409, "This lock already has a saved pairing; load it instead"); return; }
+    if (!settings_.hasFreePairedSlot()) { sendError(409, "Pairing storage is full"); return; }
+    if (xSemaphoreTake(bleMutex_, pdMS_TO_TICKS(100)) != pdTRUE) { sendError(409, "BLE busy"); return; }
+    String error;
+    bool ok = ttlock_.pairThirdParty(lock, error);
+    xSemaphoreGive(bleMutex_);
+    if (!ok) {
+      Util::secureZero(&lock, sizeof(lock));
+      sendError(502, error + ". If the lock accepted pairing but the response was lost, remove the bridge from the lock before trying again."); return;
+    }
+    JsonDocument bundle;
+    if (!bundleCrypto_.encryptLock(lock, bundle, error)) {
+      // Do not destroy the only returned credentials on an encryption error.
+      // No fallback stores secrets unencrypted; the lock pairing must be removed.
+      Util::secureZero(&lock, sizeof(lock));
+      sendError(500, "Pairing succeeded but bundle encryption failed. Remove the bridge from the lock before retrying."); return;
+    }
+    String encoded; serializeJson(bundle, encoded);
+    bool saved = settings_.savePairedBundle(lock.mac, encoded);
+    JsonDocument out; out["ok"] = true; out["saved"] = saved;
+    out["bundle"] = bundle.as<JsonVariantConst>();
+    out["message"] = saved ? "Bridge paired and encrypted credentials saved" : "Pairing succeeded but storage failed; save the encrypted context immediately";
+    sendJson(200, out);
+    Util::secureZero(&lock, sizeof(lock));
+  });
+
+  server_.on("/api/locks/third-party/load", HTTP_POST, [this]() {
+    if (!authenticated()) { sendError(401, "Login required"); return; }
+    JsonDocument doc; if (!readJson(doc)) return;
+    String saved = settings_.pairedBundle(String(doc["mac"] | ""));
+    if (saved.isEmpty()) { sendError(404, "No saved pairing for this lock"); return; }
+    JsonDocument bundle;
+    if (deserializeJson(bundle, saved)) { sendError(500, "Saved pairing is invalid"); return; }
+    LockConfig check{}; String error;
+    bool valid = bundleCrypto_.decryptLock(bundle.as<JsonVariantConst>(), check, error);
+    Util::secureZero(&check, sizeof(check));
+    if (!valid) { sendError(409, "Saved pairing cannot be decrypted with the current site key"); return; }
+    sendJson(200, bundle);
+  });
+
+  server_.on("/api/locks/third-party/forget", HTTP_POST, [this]() {
+    if (!authenticated()) { sendError(401, "Login required"); return; }
+    JsonDocument doc; if (!readJson(doc)) return;
+    if (!settings_.removePairedBundle(String(doc["mac"] | ""))) { sendError(404, "No saved pairing for this lock"); return; }
+    JsonDocument out; out["ok"] = true;
+    out["message"] = "Local pairing removed. Revoke the bridge on the lock separately; existing webhook headers still contain the credentials.";
+    sendJson(200, out);
   });
 
   server_.on("/api/locks/bundle", HTTP_POST, [this]() {

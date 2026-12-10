@@ -1,6 +1,7 @@
 #include "TTLockClient.h"
 #include "AppConfig.h"
 #include "Util.h"
+#include "ThirdPartyProtocol.h"
 #include <mbedtls/aes.h>
 #include <algorithm>
 #include <ctime>
@@ -12,6 +13,9 @@ namespace {
 constexpr uint8_t TTLOCK_DEFAULT_AES_KEY[16] = {
     0x98, 0x76, 0x23, 0xE8, 0xA9, 0x23, 0xA1, 0xBB,
     0x3D, 0x9E, 0x7D, 0x03, 0x78, 0x12, 0x45, 0x88};
+constexpr uint8_t THIRD_PARTY_ADD_KEY[16] = {
+    0x87, 0x12, 0x35, 0xae, 0x45, 0x23, 0xc9, 0xe3,
+    0x3f, 0x67, 0x34, 0x32, 0xbd, 0xf9, 0xa2, 0xc9};
 
 void logProtocolEvent(const char* direction, uint8_t command, size_t frameLen, const char* detail = nullptr) {
   Serial.printf("[TTLock] %s cmd=0x%02X bytes=%u", direction, command,
@@ -276,7 +280,7 @@ const NimBLEAdvertisedDevice* TTLockClient::findDevice(const char* mac, NimBLESc
 bool TTLockClient::unlock(const LockConfig& lock, String& error) {
   // V7.9 preflight: an unlock frame requires real Unix time. Do not connect to
   // the lock and burn BLE retries while SNTP is still synchronizing.
-  if (time(nullptr) < 1577836800) {
+  if (!lock.thirdParty && time(nullptr) < 1577836800) {
     error = "ESP system clock is not set; waiting for SNTP before unlocking";
     Serial.println("[TTLock][V7.9][CLOCK] time not ready; BLE attempt deferred");
     return false;
@@ -295,6 +299,7 @@ bool TTLockClient::unlock(const LockConfig& lock, String& error) {
       return true;
     }
     error = localError;
+    if (lock.thirdParty && error.startsWith("Third-party open outcome unknown")) return false;
     Serial.printf("[TTLock][TIMING] attempt %u/%u FAILED duration=%lu ms error=%s\n",
                   attempt, AppConfig::UNLOCK_ATTEMPTS,
                   (unsigned long)(millis() - attemptStarted), localError.c_str());
@@ -311,7 +316,7 @@ bool TTLockClient::unlock(const LockConfig& lock, String& error) {
 bool TTLockClient::unlockRecoveryOnly(const LockConfig& lock, String& error) {
   // Same preflight for deferred retries. The worker will put the request back
   // at the end of the queue instead of consuming a BLE attempt.
-  if (time(nullptr) < 1577836800) {
+  if (!lock.thirdParty && time(nullptr) < 1577836800) {
     error = "ESP system clock is not set; waiting for SNTP before unlocking";
     Serial.println("[TTLock][V7.9][CLOCK] time not ready; deferred retry stays queued");
     return false;
@@ -490,8 +495,150 @@ bool TTLockClient::initializeAttempt(LockConfig& lock, String& error) {
 bool TTLockClient::unlockAttempt(const LockConfig& lock, String& error, bool recoveryScan) {
   if (!validateProtocolForUnlock(lock, error)) return false;
   const uint32_t started = millis();
-  const bool ok = unlockV3Attempt(lock, error, recoveryScan);
+  LockConfig thirdLock = lock;
+  const bool ok = lock.thirdParty ? thirdPartyAttempt(thirdLock, false, error, recoveryScan)
+                                  : unlockV3Attempt(lock, error, recoveryScan);
+  Util::secureZero(&thirdLock, sizeof(thirdLock));
   recordStatus(lock, ok, millis() - started);
+  return ok;
+}
+
+bool TTLockClient::pairThirdParty(LockConfig& lock, String& error) {
+  if (!supportsLocalUnlock(lock)) { error = "Third-party pairing requires a V3 lock"; return false; }
+  NimBLEAddress address = NimBLEDevice::getAddress();
+  if (!address.isPublic() || address.isNull()) { error = "A stable public BLE address is required"; return false; }
+  memcpy(lock.bridgeAddress, address.getVal(), sizeof(lock.bridgeAddress));
+  return thirdPartyAttempt(lock, true, error);
+}
+
+bool TTLockClient::thirdPartyAttempt(LockConfig& lock, bool pairing, String& error, bool recovery) {
+  using namespace ThirdPartyProtocol;
+  const uint32_t operationStarted = millis();
+  NimBLEAddress own = NimBLEDevice::getAddress();
+  if (!own.isPublic() || memcmp(own.getVal(), lock.bridgeAddress, 6) != 0) {
+    error = "Bridge BLE identity differs from the paired identity"; return false;
+  }
+  NimBLEScan* scanner = NimBLEDevice::getScan();
+  NimBLEAddress address(std::string(lock.mac), BLE_ADDR_PUBLIC);
+  NimBLEClient* client = nullptr;
+  bool connected = false;
+  bool cachedClient = false;
+  if (pairing) {
+    if (scanner->isScanning()) scanner->stop();
+    scanner->setScanCallbacks(nullptr, false);
+    scanner->setMaxResults(40);
+    scanner->setActiveScan(true);
+    scanner->setInterval(100); scanner->setWindow(100);
+    NimBLEScanResults results = scanner->getResults(AppConfig::BLE_SCAN_TIMEOUT_MS, false);
+    const NimBLEAdvertisedDevice* device = nullptr;
+    const NimBLEUUID pairingService("00001911-0000-1000-8000-00805f9b34fb");
+    for (int i = 0; i < results.getCount(); ++i) {
+      const auto* candidate = results.getDevice(i);
+      if (!candidate || !candidate->isAdvertisingService(pairingService) || !candidate->haveManufacturerData()) continue;
+      const std::string data = candidate->getManufacturerData();
+      if (!matchesPairingAdvertisement(reinterpret_cast<const uint8_t*>(data.data()), data.size(), address.getVal())) continue;
+      device = candidate; break;
+    }
+    if (!device) {
+      scanner->clearResults(); startGatewayScanner();
+      error = "No matching 0x1911 pairing advertisement; enable third-party addition and wake the lock"; return false;
+    }
+    client = NimBLEDevice::createClient();
+    if (!client) {
+      NimBLEClient* evict = NimBLEDevice::getDisconnectedClient();
+      if (evict) { NimBLEDevice::deleteClient(evict); client = NimBLEDevice::createClient(); }
+    }
+    if (!client) { scanner->clearResults(); startGatewayScanner(); error = "No BLE client available"; return false; }
+    client->setConnectRetries(0);
+    client->setConnectTimeout(AppConfig::BLE_RECOVERY_CONNECT_TIMEOUT_MS);
+    connected = client->connect(device);
+    scanner->clearResults();
+  } else {
+    client = NimBLEDevice::getClientByPeerAddress(address);
+    cachedClient = client != nullptr;
+    if (!client) client = NimBLEDevice::createClient(address);
+    if (!client) {
+      NimBLEClient* evict = NimBLEDevice::getDisconnectedClient();
+      if (evict) { NimBLEDevice::deleteClient(evict); client = NimBLEDevice::createClient(address); }
+    }
+    if (!client) { error = "No BLE client available"; return false; }
+    client->setConnectRetries(0);
+    client->setConnectTimeout(recovery ? AppConfig::BLE_RECOVERY_CONNECT_TIMEOUT_MS : AppConfig::BLE_FAST_CONNECT_TIMEOUT_MS);
+    client->setConnectionParams(AppConfig::BLE_CONN_INTERVAL_MIN, AppConfig::BLE_CONN_INTERVAL_MAX,
+                                AppConfig::BLE_CONN_LATENCY, AppConfig::BLE_CONN_SUPERVISION_TIMEOUT);
+    // Connect directly; a sleeping lock may not have a recent cached sighting.
+    if (scanner->isScanning()) scanner->stop();
+    connected = client->connect(address, false, false, false);
+  }
+  bool ok = false;
+  bool invalidateCache = false;
+  NimBLERemoteCharacteristic* notify = nullptr;
+  if (!connected) error = "BLE connection failed";
+  else do {
+    GattEndpoint endpoint;
+    if (!resolveGatt(client, endpoint) || String(endpoint.transportName) != "TTLock 0x1910") {
+      error = "TTLock 0x1910/FFF2/FFF4 service not found"; invalidateCache = true; break;
+    }
+    active_ = this; clearResponses(); notify = endpoint.notify;
+    if (!notify->subscribe(true, notifyCallback)) { notify = nullptr; error = "Notification subscription failed"; invalidateCache = true; break; }
+    delay(AppConfig::BLE_POST_NOTIFY_SETTLE_MS);
+    auto send = [&](Operation op, const std::vector<uint8_t>& payload, const uint8_t key[16], std::vector<uint8_t>& response) {
+      std::vector<uint8_t> cipher;
+      if (!aesCbcEncrypt(key, payload.data(), payload.size(), cipher)) { error = "AES encryption failed"; return false; }
+      auto wire = frame(cipher);
+      if (!cipher.empty()) Util::secureZero(cipher.data(), cipher.size());
+      if (wire.size() < 2) { error = "Third-party frame creation failed"; return false; }
+      wire.resize(wire.size() - 2); // exchange() appends the transport terminator.
+      if (!exchange(endpoint.write, wire, key, kCommand, response, error)) {
+        invalidateCache = lastExchangeFailure_ == ExchangeFailure::Transport || lastExchangeFailure_ == ExchangeFailure::Timeout;
+        return false;
+      }
+      if (response.size() < 2 || response[1] != static_cast<uint8_t>(op)) { error = "Unexpected third-party response"; return false; }
+      return true;
+    };
+    std::vector<uint8_t> plain;
+    struct WipePlain {
+      std::vector<uint8_t>& value;
+      ~WipePlain() { if (!value.empty()) Util::secureZero(value.data(), value.size()); }
+    } wipePlain{plain};
+    uint8_t battery = 0;
+    if (pairing) {
+      auto payload = identityPayload(Operation::Pair, lock.bridgeAddress);
+      if (!send(Operation::Pair, payload, THIRD_PARTY_ADD_KEY, plain)) break;
+      uint8_t key[16]{}; uint32_t token = 0;
+      if (!parsePairResponse(plain, battery, token, key)) { error = "Invalid or rejected pairing response; the lock may have added the bridge"; break; }
+      memcpy(lock.aesKey, key, sizeof(key)); Util::secureZero(key, sizeof(key));
+      lock.thirdPartyToken = token; lock.thirdParty = true;
+      ok = true;
+    } else {
+      uint32_t challenge = 0;
+      auto payload = identityPayload(Operation::Challenge, lock.bridgeAddress);
+      if (!send(Operation::Challenge, payload, lock.aesKey, plain)) break;
+      if (!parseChallengeResponse(plain, battery, challenge)) { error = "Invalid third-party challenge response"; break; }
+      plain.clear();
+      payload = controlPayload(Operation::Open, lock.thirdPartyToken, challenge);
+      if (!send(Operation::Open, payload, lock.aesKey, plain)) {
+        error = "Third-party open outcome unknown: " + error;
+        break;
+      }
+      uint8_t result = 0xff;
+      if (!parseOperationResponse(plain, Operation::Open, battery, result) || result != 0) {
+        error = "Third-party open outcome unknown: invalid or rejected response"; break;
+      }
+      recordStatus(lock, true, 0, battery);
+      ok = true;
+    }
+  } while (false);
+  if (notify) notify->unsubscribe();
+  active_ = nullptr;
+  if (client->isConnected()) client->disconnect();
+  // Keep discovered attributes for subsequent opens. Pairing may use a
+  // different advertised peer address, so never retain that temporary client.
+  if (pairing || invalidateCache || (!connected && !cachedClient)) NimBLEDevice::deleteClient(client);
+  startGatewayScanner();
+  Serial.printf("[TTLock][THIRD] %s %s total=%lu ms cache=%s\n", pairing ? "pair" : "unlock",
+                ok ? "success" : "failed", (unsigned long)(millis() - operationStarted),
+                cachedClient ? "hit" : "miss");
   return ok;
 }
 

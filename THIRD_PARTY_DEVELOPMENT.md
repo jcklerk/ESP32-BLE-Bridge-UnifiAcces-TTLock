@@ -1,0 +1,19 @@
+# Third-party BLE pairing (experimental)
+
+The bridge supports an experimental third-party-device flow based on the supplied Sciener example. It retains the existing V3 setup and unlock path. Third-party support cannot be inferred from a V3 advertisement: the lock must support feature 77 and its administrator must enable third-party addition. The bundled iOS SDK declares this administrative operation, but this bridge does not implement it and the TTLock consumer app is not known to expose it. Use a compatible TTLock SDK application with the administrator's lock data.
+
+1. Back up the site key and existing webhook configuration. Use a spare lock and retain access to its administrator controls and a mechanical key.
+2. In the portal, scan for and select the initialized lock, and set its name and ID. In a compatible SDK app, authorize third-party device addition.
+3. Wake the lock and immediately select **Pair this bridge** in the portal. Pairing sends one request and disconnects. There are no automatic pairing retries because a lost response can leave a device added to the lock.
+4. Select **Test third-party unlock**. Copy the displayed UniFi webhook headers and replace the headers for this lock in Alarm Manager. Other locks and existing V3 webhooks continue to use their existing bundles.
+5. After a restart, select the lock and use **Load saved pairing** to recover its encrypted context. Up to 12 pairings can be stored locally.
+
+The lock's permanent token and AES key are stored in an AES-GCM encrypted bundle in ESP32 Preferences and in the generated encrypted webhook headers. The site key is also stored on the device; flash encryption is needed for protection against someone reading the flash. The existing portal uses HTTP; only use it on a trusted management network. Changing the site key makes stored bundles unreadable until the original key is restored. The bundle is bound to the ESP32's public BLE identity; replacing the bridge requires a new pairing and new webhook headers.
+
+**Forget local pairing** removes only the local stored copy. Revoke the device on the lock separately using the administrator SDK, and replace or remove any existing webhook headers, which contain an encrypted credential copy. If a pairing times out, or encryption fails after the lock accepts it, the lock may have registered the bridge even though no usable credentials were saved. Revoke that device before retrying. If saving fails but the portal returns a bundle, copy its headers immediately before leaving the page.
+
+Unlocking uses command 0x88: obtain a fresh challenge, then send the permanent token plus challenge modulo 2^32. Pairing uses the example's default key; subsequent requests use the lock-returned key. Response battery values appear in the Devices card. The response parser requires the example's documented lengths, CRC, AES padding, command and zero result for open. The supplied example has incomplete platform functions and inconsistent result fields, so the exact response interpretation, MAC byte order, support and timings must be verified on the target lock. A successful firmware build does not prove that the lock opened. A third-party failure does not silently switch to V3; choose the existing V3 webhook explicitly if required.
+
+Pairing scans for the selected lock’s 0x1911 advertisement and its add-enabled status. Unlock connects directly to the configured public lock address and reuses discovered GATT attributes when available. The path has not been benchmarked and is not yet demonstrated to be faster than V3. Test pairing, repeated opens, restart, battery reporting, failure and revocation on hardware before relying on it. BLE work is serialized with existing portal and webhook operations.
+
+Host test: `c++ -std=c++11 -Iinclude src/ThirdPartyProtocol.cpp tests/test_third_party.cpp -o /tmp/ttlock-third-party-test && /tmp/ttlock-third-party-test`.
